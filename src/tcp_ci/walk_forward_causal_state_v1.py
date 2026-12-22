@@ -23,7 +23,8 @@ class CausalState:
     prepare has no oracle input. advance validates matching oracle before mutation.
     Caller still must freeze/score ALL selections before advance.
     """
-    def __init__(self):
+    def __init__(self, *, expected_project=v1.PROJECT):
+        self._expected_project=expected_project
         self.tests = {}
         self.durations = Counter()
         self.last_index = 0
@@ -37,7 +38,7 @@ class CausalState:
     def prepare(self, context):
         if self._pending is not None:
             raise ValueError('Previous build not advanced')
-        ids = v1._identity(context, v1.CTX, 'context')
+        ids = v1._identity(context, v1.CTX, 'context', expected_project=self._expected_project)
         if ids != {self.last_index + 1}:
             raise ValueError('Expected next build')
         ctx = context.loc[:, v1.CTX].copy().sort_values('test_id', kind='stable').reset_index(drop=True)
@@ -99,7 +100,7 @@ class CausalState:
     def advance(self, oracle):
         if self._pending is None:
             raise ValueError('No prepared build')
-        realized = v1._truth(self._pending,oracle)
+        realized = v1._truth(self._pending,oracle,expected_project=self._expected_project)
         i = self.last_index + 1
         updates = {}
         increments = Counter()

@@ -9,6 +9,57 @@ from src.tcp_ci.walk_forward_causal_state_v1 import CausalState
 from src.tcp_ci.rq2_cold_start_orchestrator import _select_with_cost_provider
 from src.tcp_ci.walk_forward_pre_freeze_v1 import _budget_inputs_with_provider
 
+def _choose_target(state, pre, decision, snapshots, index, config, h2_enabled, *, project_id):
+    choices=[]; prediction_cache={}; budget_inputs=None
+    prepared_costs=None
+    cost_error=None
+    def cost_provider():
+        nonlocal prepared_costs,cost_error
+        if cost_error is not None:
+            raise ValueError(cost_error)
+        if prepared_costs is None:
+            try:
+                prepared_costs=state.estimated_costs(pre)
+            except ValueError as e:
+                if str(e)!=NO_POSITIVE_HISTORY_ERROR: raise
+                cost_error=str(e)
+                raise
+        return prepared_costs
+    for model in config.models:
+        for arm in config.arms:
+            s=snapshots[model,arm]
+            if s.last_development_build_index>=index: raise AssertionError('Snapshot overlaps target')
+            if id(s) not in prediction_cache:
+                prediction_cache[id(s)]=predict_from_rq1_snapshot(s,pre.loc[:,KEY+list(s.feature_columns)].copy())
+            pred=prediction_cache[id(s)]
+            # Canonical one-to-one align, no positional assumptions from prediction API.
+            aligned=pre[KEY].merge(pred,on=KEY,how='outer',sort=False,validate='one_to_one',indicator=True)
+            if len(aligned)!=len(pre) or not aligned['_merge'].eq('both').all() or not aligned[KEY].reset_index(drop=True).equals(pre[KEY].reset_index(drop=True)):
+                raise ValueError('Prediction identity/order mismatch')
+            for variant,col in PROBABILITY_COLUMNS.items():
+                p=aligned[col].to_numpy(dtype=float)
+                skipped=variant!='uncalibrated' and not s.calibration_support_sufficient
+                if skipped and not np.isnan(p).all(): raise ValueError('Invalid skipped calibration probabilities')
+                if not skipped and (not np.isfinite(p).all() or ((p<0)|(p>1)).any()):
+                    raise ValueError('Invalid probability vector')
+                for rho in config.rho:
+                    sel=None if skipped else _select_with_cost_provider(decision,cost_provider,p,rho)
+                    h2_status, paired = 'not_requested', None
+                    if h2_enabled:
+                        if skipped:
+                            h2_status = 'INSUFFICIENT_CALIBRATION_SUPPORT'
+                        elif sel.selection_mode == 'fallback_retest_all':
+                            h2_status, paired = _h2_pair(sel,None,model,variant,rho,index,project_id=project_id)
+                        else:
+                            if budget_inputs is None: budget_inputs=_budget_inputs_with_provider(pre,decision,cost_provider)
+                            h2_status, paired = _h2_pair(sel,budget_inputs,model,variant,rho,index,project_id=project_id)
+                    choices.append(Choice(arm,model,variant,rho,s.last_development_build_index,
+                                          'INSUFFICIENT_CALIBRATION_SUPPORT' if skipped else 'computed',sel,
+                                          () if skipped else tuple(float(x) for x in p),
+                                          tuple(pre.test_id), h2_status, paired))
+    frozen=tuple(choices)
+    return frozen
+
 def _run_incremental(dev, contexts, reveal, *, config=WorkingConfig(), on_fixed=lambda i, choices:None, h2_enabled=False, snapshot_fitter=None, scored_sink=None):
     """Synthetic engineering only. No file loader. Caller reveal is invoked once after all choices."""
     if (config.execution_authorized is not False or config.feature_scope!='F1_ONLY_V1'
@@ -52,54 +103,7 @@ def _run_incremental(dev, contexts, reveal, *, config=WorkingConfig(), on_fixed=
                         raise AssertionError('Invalid snapshot')
                     fit_events.append((index,model,arm,snapshot.last_development_build_index))
                     for a in (ARMS if arm=='initial' else [arm]): snapshots[model,a]=snapshot
-        choices=[]; prediction_cache={}; budget_inputs=None
-        prepared_costs=None
-        cost_error=None
-        def cost_provider():
-            nonlocal prepared_costs,cost_error
-            if cost_error is not None:
-                raise ValueError(cost_error)
-            if prepared_costs is None:
-                try:
-                    prepared_costs=state.estimated_costs(pre)
-                except ValueError as e:
-                    if str(e)!=NO_POSITIVE_HISTORY_ERROR: raise
-                    cost_error=str(e)
-                    raise
-            return prepared_costs
-        for model in config.models:
-            for arm in config.arms:
-                s=snapshots[model,arm]
-                if s.last_development_build_index>=index: raise AssertionError('Snapshot overlaps target')
-                if id(s) not in prediction_cache:
-                    prediction_cache[id(s)]=predict_from_rq1_snapshot(s,pre.loc[:,KEY+list(s.feature_columns)].copy())
-                pred=prediction_cache[id(s)]
-                # Canonical one-to-one align, no positional assumptions from prediction API.
-                aligned=pre[KEY].merge(pred,on=KEY,how='outer',sort=False,validate='one_to_one',indicator=True)
-                if len(aligned)!=len(pre) or not aligned['_merge'].eq('both').all() or not aligned[KEY].reset_index(drop=True).equals(pre[KEY].reset_index(drop=True)):
-                    raise ValueError('Prediction identity/order mismatch')
-                for variant,col in PROBABILITY_COLUMNS.items():
-                    p=aligned[col].to_numpy(dtype=float)
-                    skipped=variant!='uncalibrated' and not s.calibration_support_sufficient
-                    if skipped and not np.isnan(p).all(): raise ValueError('Invalid skipped calibration probabilities')
-                    if not skipped and (not np.isfinite(p).all() or ((p<0)|(p>1)).any()):
-                        raise ValueError('Invalid probability vector')
-                    for rho in config.rho:
-                        sel=None if skipped else _select_with_cost_provider(decision,cost_provider,p,rho)
-                        h2_status, paired = 'not_requested', None
-                        if h2_enabled:
-                            if skipped:
-                                h2_status = 'INSUFFICIENT_CALIBRATION_SUPPORT'
-                            elif sel.selection_mode == 'fallback_retest_all':
-                                h2_status, paired = _h2_pair(sel,None,model,variant,rho,index)
-                            else:
-                                if budget_inputs is None: budget_inputs=_budget_inputs_with_provider(pre,decision,cost_provider)
-                                h2_status, paired = _h2_pair(sel,budget_inputs,model,variant,rho,index)
-                        choices.append(Choice(arm,model,variant,rho,s.last_development_build_index,
-                                              'INSUFFICIENT_CALIBRATION_SUPPORT' if skipped else 'computed',sel,
-                                              () if skipped else tuple(float(x) for x in p),
-                                              tuple(pre.test_id), h2_status, paired))
-        frozen=tuple(choices)
+        frozen=_choose_target(state,pre,decision,snapshots,index,config,h2_enabled,project_id=v1.PROJECT)
         if scored_sink is None: all_choices[index]=frozen
         on_fixed(index,frozen)
         # Only now call oracle. No future oracle table or schema inspection in _run.
@@ -126,8 +130,10 @@ import pickle
 from src.tcp_ci import walk_forward_pre_freeze_v1 as v1
 
 class _ScoredSpool:
-    def __init__(self):
-        self._tmp = TemporaryDirectory(prefix='r6-synthetic-')
+    def __init__(self, *, project_id=v1.PROJECT, evidence_v2=False, scratch_root=None):
+        self._evidence_v2=evidence_v2
+        self._project_id=project_id
+        self._tmp = TemporaryDirectory(prefix='r6-synthetic-', dir=scratch_root)
         self._path = Path(self._tmp.name)/'scored.sqlite'
         self._db = sqlite3.connect(str(self._path))
         self._db.execute('CREATE TABLE oracle (target INTEGER PRIMARY KEY, payload BLOB NOT NULL)')
@@ -144,7 +150,7 @@ class _ScoredSpool:
         if self._closed or self._sealed: raise ValueError('Spool not writable')
         if self._schedule and index<=self._schedule[-1]: raise ValueError('Nonchronological scored target')
         if set(oracle.columns)!=set(v1.ORACLE): raise ValueError('Oracle schema mismatch')
-        if set(oracle.build_index)!={index}: raise ValueError('Oracle target mismatch')
+        if set(oracle.build_index)!={index} or set(oracle.project_id)!={self._project_id}: raise ValueError('Oracle target mismatch')
         lookup={(r['arm'],r['model'],r['variant'],r['rho']):r for r in reports}
         if len(lookup)!=len(reports) or len(choices)!=len(reports): raise ValueError('Duplicate/incomplete reports')
         groups={}; seen=set()
@@ -173,7 +179,7 @@ class _ScoredSpool:
                 group=pickle.loads(payload); oracle[index]=pickle.loads(truth)
                 choices[index]=tuple(c for c,r in group); reports.extend(r for c,r in group)
             if list(choices)!=self._schedule: raise ValueError('Incomplete stratum schedule')
-            matrix=v1._report_matrix(choices,reports,oracle)
+            matrix=v1._report_matrix(choices,reports,oracle,project_id=self._project_id,evidence_v2=self._evidence_v2)
             summary,actual=v1._rq2_summary(matrix)
             rq3,blocks=v1._rq3_common_targets(matrix['status'],actual,self._schedule)
             # Drop bulky selections and oracle before yielding the single stratum.

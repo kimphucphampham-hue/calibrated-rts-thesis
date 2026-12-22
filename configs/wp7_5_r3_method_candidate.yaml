@@ -1,0 +1,407 @@
+version: 1.1-candidate-r3a
+status: WORKING_DESIGN_NOT_APPROVED
+execution_authorized: false
+evidence_scope: pre_freeze_documentary_only
+provenance:
+  git_head_researcher_verified: 2f2a7b08313fa606e4d6c4f5937c85baf477ee95
+  calibration_evidence_sha256: 880127b412c0a2111f9b7ae28f9bbf171ef721547cd25192e64652b56f91de1c
+  existing_calibration_config: configs/calibration_v1.yaml
+  existing_rq1_config: configs/rq1_v1.yaml
+  calibration_amendment: AMD-001
+  calibration_splitter: src/tcp_ci/calibration_split.py
+  protocol_amendment_candidate: AMD-003
+  previous_pilot_exposure_disclosure_required: true
+  preserve_phase11_configs: true
+  r2_packet_sha256: a78693f724787483eadd51c9f17ca10110b6139222ec3cae9a481e4ceeafcbcb
+  r2_reference_sha256: f7725ebcc519d7e7103928adbafd6ef0fefc4994fd8c679875326207c1680549
+  input_pins_sha256: e8eb20f625d68de23ec313936f32273a25d633820be99bd685281be28666c421
+  last_full_pytest: 638 passed, 20 warnings (historical §207)
+cohort:
+  dataset: TCP-CI
+  dataset_version: v3
+  candidate_projects_config: configs/core_projects_v1.yaml
+  target_projects: 10
+  minimum_final_eligible_projects: 8
+  final_eligibility: NOT_VERIFIED
+  final_c6:
+    status: PROPOSED
+    minimum_actual_model_fit_builds: 100
+    minimum_actual_calibration_builds: 20
+    minimum_evaluation_builds: 20
+    initial_calibrated_support_required_for_full_matrix: true
+    model_fit_both_classes_required_for_fit: true
+    calibrated_matrix_eligibility_rule: proposed_require_initial_both_fit_classes_and_sufficient_calibration_no_eval_outcome_exclusion
+    no_performance_based_project_selection: true
+    zero_evaluation_failures_not_automatic_exclusion: true
+  project_ids:
+  - datasets/camunda@camunda-bpm-platform
+  - datasets/apache@shardingsphere
+  - datasets/facebook@buck
+  - datasets/Angel-ML@angel
+  - datasets/zolyfarkas@spf4j
+  - datasets/CompEvol@beast2
+  - datasets/EMResearch@EvoMaster
+  - datasets/Graylog2@graylog2-server
+  - datasets/JMRI@JMRI
+  - datasets/SonarSource@sonarqube
+  raw_timezone_unresolved:
+  - datasets/facebook@buck
+  - datasets/Graylog2@graylog2-server
+  - datasets/SonarSource@sonarqube
+  conditional_metadata_policy: logical_calendar_order_only_not_verified_utc
+  raw_naive_builds: 8800
+  adjacent_timestamp_ties: 118
+  periodic_tied_cutoffs: 7
+temporal:
+  observation_regime: retrospective_full_information
+  actual_ci_result_completion: NOT_VERIFIED
+  unit: build
+  ordering:
+  - build_started_at
+  - build_id
+  history_key: build_index
+  initial_development_fraction: 0.8
+  rounding: floor
+  evaluation_targets: all_remaining_builds
+  prior_only: true
+  no_random_split: true
+  no_evaluation_performance_tuning: true
+  separate_decision_and_postselection_oracle: true
+  history_update: after_selection_and_scoring_for_later_logical_builds_only
+  calibration:
+    reuse_existing_splitter: true
+    initial_model_fit_fraction_of_development: 0.8
+    initial_calibration_fraction_of_development: 0.2
+    rounding: floor
+    expansion: backward_one_build
+    minimum_model_fit_builds: 100
+    minimum_support:
+      positive_rows: 5
+      negative_rows: 5
+      failing_builds: 2
+      passing_builds: 2
+    insufficient_support_status: INSUFFICIENT_CALIBRATION_SUPPORT
+    insufficient_support_actions:
+      uncalibrated: run_if_base_fit_valid
+      platt: skip_with_status
+      isotonic: skip_with_status
+    splitter_requires_caller_prior_prefix_validation: true
+    refresh_insufficient_support_arm_policy: skip_affected_variants_until_next_successful_scheduled_refresh_raw_if_valid_no_retry
+  candidate_universe: recorded_target_test_ids_idealized_offline
+  timestamp_order: pinned_derived_logical_order_reconstruct_from_raw_metadata
+  true_ci_completion: NOT_VERIFIED
+  raw_timezone_imputation: false
+rq1:
+  feature_set: F1_ONLY_V1
+  models:
+  - logistic_regression
+  - random_forest
+  - xgboost
+  probability_variants:
+  - uncalibrated
+  - platt
+  - isotonic
+  preprocessing_fit_only: true
+  existing_model_parameters: retain_verify_mapping_before_execution
+  platt_epsilon: 1.0e-06
+  ece_bins: 10
+  ece_binning: equal_width
+  h1_non_degradation_definition: observed_AP_and_ROC_AUC_each_nonnegative_difference_every_joint_defined_project_min_8_not_NI
+  probability_columns:
+  - p_uncalibrated
+  - p_platt
+  - p_isotonic
+  feature_representation: causal_in_memory_F1_binary64_not_stored_csv
+  features:
+  - failure_rate_history
+  - recent_failure
+  - consecutive_failures
+  - consecutive_passes
+  - test_age_builds
+  - time_since_last_failure_builds
+  - execution_time_mean_history_ms
+  support_fields:
+  - history_available
+  - prior_execution_count
+  - prior_failure_count
+  model_parameters_source: configs/rq1_models_v1.yaml
+  hyperparameter_tuning: false
+rq2:
+  rho:
+  - '0.90'
+  - '0.95'
+  - '0.99'
+  selector: RiskDensitySort
+  milp_role: small_case_oracle
+  milp_max_tests: 50
+  milp_time_limit_seconds: 10
+  historical_cost: positive_test_history_mean_else_earlier_same_project_positive_median
+  zero_risk_action: retest_all_with_distinct_reason
+  missing_positive_cost_history_action: retest_all_with_distinct_reason
+  invalid_inputs: fail_explicitly
+  h2:
+    primary_working_comparison: same_estimated_cost_cap
+    comparators:
+    - random
+    - failure_history
+    - history_duration
+    matched_count: secondary
+    report_budget_utilization: true
+    comparable_budget_criterion: same_pre_target_estimated_cap_not_equal_realized_spend
+    exact_equal_cost_claim: false
+    hypothesis_rho:
+    - '0.95'
+    - '0.99'
+    primary_reference:
+      model: logistic_regression
+      variant: platt
+      arm: static
+    high_recall_guard: 0.95
+    primary_components:
+    - FR_higher
+    - RTR_lower
+  random:
+    scheme: rq2-m2-05-seed-v1
+    build_identity: build_index
+    repetitions: 30
+    golden_vector: 4968361439849426895
+    base_seed: 20261113
+    condition_key_fields:
+    - model
+    - probability
+    - rho
+    - cost_policy
+    - observation_regime
+    arm_excluded: true
+rq3:
+  arms:
+  - static
+  - h5
+  - h10
+  - h20
+  periodic_intervals_builds:
+  - 5
+  - 10
+  - 20
+  target_position_origin: 0
+  refresh_rule: j_gt_0_and_j_mod_h_eq_0_before_target
+  refresh_training_scope: expanding_strictly_earlier_prefix
+  same_initial_snapshot: true
+  same_evaluation_targets: true
+  same_target_features_cost_vector_rho: true
+  report_fit_calibration_overhead: true
+  common_budget_contrast: native_rho_same_targets_not_equal_spend
+  decay_variance_estimands: L=max(0,FR_early-FR_late); sample variance of complete
+    20-scheduled-target blocks
+  acceptable_overhead: median_serial_work_proxy_B_nonnegative
+  primary_reference:
+    model: logistic_regression
+    variant: platt
+    rho: '0.95'
+  primary_requires_all_scheduled_targets_computed: true
+  minimum_paired_defined_blocks: 2
+  block_size: 20
+  report_attempted_fit_times: true
+reporting:
+  independent_unit: project
+  preserve_undefined_denominators_and_skips: true
+  random_repetitions_aggregate_within_project: true
+  metrics_rq2:
+  - FR
+  - TSR
+  - RTR
+  - MFR
+  report_recorded_test_duration_not_ci_wall_clock: true
+  statistics:
+    summary:
+    - median
+    - IQR
+    paired_test_where_applicable: Wilcoxon
+    multiplicity: Holm
+    exact_contrast_family_and_bootstrap_settings: see_R2_reference_section_4_and_R3A_addendum
+    primary_contrasts:
+    - rq: RQ1
+      id: logistic_regression_platt_vs_uncalibrated_static
+      metrics:
+      - brier
+      - ece
+      oriented: raw_minus_calibrated
+      bootstrap_seeds:
+        brier: 962786162859357489
+        ece: 539223295021896761
+    - rq: RQ1
+      id: logistic_regression_isotonic_vs_uncalibrated_static
+      metrics:
+      - brier
+      - ece
+      oriented: raw_minus_calibrated
+      bootstrap_seeds:
+        brier: 13749678960923070876
+        ece: 4339297702551769841
+    - rq: RQ1
+      id: random_forest_platt_vs_uncalibrated_static
+      metrics:
+      - brier
+      - ece
+      oriented: raw_minus_calibrated
+      bootstrap_seeds:
+        brier: 1472445257170065412
+        ece: 2619446705097313641
+    - rq: RQ1
+      id: random_forest_isotonic_vs_uncalibrated_static
+      metrics:
+      - brier
+      - ece
+      oriented: raw_minus_calibrated
+      bootstrap_seeds:
+        brier: 16298930281958031985
+        ece: 15131836143862798178
+    - rq: RQ1
+      id: xgboost_platt_vs_uncalibrated_static
+      metrics:
+      - brier
+      - ece
+      oriented: raw_minus_calibrated
+      bootstrap_seeds:
+        brier: 7417551039722559673
+        ece: 4352085703823566276
+    - rq: RQ1
+      id: xgboost_isotonic_vs_uncalibrated_static
+      metrics:
+      - brier
+      - ece
+      oriented: raw_minus_calibrated
+      bootstrap_seeds:
+        brier: 13891910323441904224
+        ece: 950635011761288950
+    - rq: RQ2
+      id: lr_platt_static_rho095_vs_random
+      metrics:
+      - fr
+      - rtr
+      oriented: reference_minus_comparator_fr__comparator_minus_reference_rtr
+      bootstrap_seeds:
+        fr: 10933063575514600143
+        rtr: 10406478606188823761
+    - rq: RQ2
+      id: lr_platt_static_rho095_vs_failure_history
+      metrics:
+      - fr
+      - rtr
+      oriented: reference_minus_comparator_fr__comparator_minus_reference_rtr
+      bootstrap_seeds:
+        fr: 4253014452887400784
+        rtr: 16612553661230638902
+    - rq: RQ2
+      id: lr_platt_static_rho095_vs_history_duration
+      metrics:
+      - fr
+      - rtr
+      oriented: reference_minus_comparator_fr__comparator_minus_reference_rtr
+      bootstrap_seeds:
+        fr: 6491537369302630465
+        rtr: 9397000618430088613
+    - rq: RQ2
+      id: lr_platt_static_rho099_vs_random
+      metrics:
+      - fr
+      - rtr
+      oriented: reference_minus_comparator_fr__comparator_minus_reference_rtr
+      bootstrap_seeds:
+        fr: 9448917945688810751
+        rtr: 6413841770662762737
+    - rq: RQ2
+      id: lr_platt_static_rho099_vs_failure_history
+      metrics:
+      - fr
+      - rtr
+      oriented: reference_minus_comparator_fr__comparator_minus_reference_rtr
+      bootstrap_seeds:
+        fr: 8755430107430564142
+        rtr: 9550088236793323961
+    - rq: RQ2
+      id: lr_platt_static_rho099_vs_history_duration
+      metrics:
+      - fr
+      - rtr
+      oriented: reference_minus_comparator_fr__comparator_minus_reference_rtr
+      bootstrap_seeds:
+        fr: 12694312618418717695
+        rtr: 5221849958161538889
+    - rq: RQ3
+      id: lr_platt_rho095_h5_vs_static
+      metrics:
+      - decay_loss
+      - block_variance
+      oriented: static_minus_periodic
+      bootstrap_seeds:
+        decay_loss: 3450394524482592198
+        block_variance: 12423029511860595100
+    - rq: RQ3
+      id: lr_platt_rho095_h10_vs_static
+      metrics:
+      - decay_loss
+      - block_variance
+      oriented: static_minus_periodic
+      bootstrap_seeds:
+        decay_loss: 15394558801583083061
+        block_variance: 4338641592250363145
+    - rq: RQ3
+      id: lr_platt_rho095_h20_vs_static
+      metrics:
+      - decay_loss
+      - block_variance
+      oriented: static_minus_periodic
+      bootstrap_seeds:
+        decay_loss: 17511081831451352603
+        block_variance: 15370694180388981647
+    minimum_defined_pairs: 8
+    one_sided: true
+    alpha: 0.05
+    holm_family_sizes:
+      RQ1: 6
+      RQ2: 6
+      RQ3: 3
+    joint_p: max_component_p
+    unavailable_family_slot_p: 1
+    bootstrap:
+      draws: 10000
+      base_seed: 20261129
+      generator: PCG64
+      resample: paired_projects_sorted_by_id
+      seed_rule: sha256_first_8_bytes_big_endian_of_20261129|RQ|contrast_id|metric_id
+    effect_size:
+    - Vargha_Delaney_A12_descriptive_marginal
+    - matched_pair_dominance_descriptive
+    - median_paired_difference
+governance:
+  M2-01: NOT_FROZEN
+  M2-02: PENDING
+  M2-03: PENDING
+  M2-04: PENDING
+  M2-05: PENDING
+  M2-06: PENDING
+  M2-07: PENDING
+  M2-08: PENDING
+  decision_review: PENDING
+  code_test_review: PENDING
+  protocol_compatibility_review: PENDING
+  AMD-003: CANDIDATE_NOT_REGISTERED_OR_APPROVED
+  overall_method_freeze: NOT_APPROVED
+  researcher_direction: delegated_working_design_preparation_no_wait_for_advisor
+  advisor_approval: NOT_OBTAINED
+  formal_execution_authorization: false
+runtime_schema: NOT_IMPLEMENTED_DO_NOT_EXECUTE
+loader:
+  status: NOT_IMPLEMENTED
+  raw_root: data/raw/tcp_ci/main_dataset
+  split_root: data/processed/tcp_ci/core_split
+  source_of_truth:
+  - builds.csv
+  - exe.csv
+  split_role: pinned_lineage_evidence_not_authoritative_float_inputs
+  one_project_at_a_time: true
+  future_oracle_access: isolated_until_all_target_decisions_fixed
+  allow_model_fit: false
+  allow_real_selection: false
+  require_full_sha256_on_input_before_any_future_execution: true

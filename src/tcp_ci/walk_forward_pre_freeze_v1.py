@@ -120,11 +120,11 @@ def _configs():
     return cfg
 
 
-def _identity(frame, columns, label):
+def _identity(frame, columns, label, *, expected_project=PROJECT):
     if not isinstance(frame,pd.DataFrame) or set(frame.columns)!=set(columns):
         raise ValueError(f'{label}: unexpected schema')
     project,indices=_check_frame(frame,label,set(columns))
-    if project!=PROJECT:
+    if project!=expected_project:
         raise ValueError('Only generated synthetic project accepted')
     if not pd.api.types.is_integer_dtype(frame.build_index):
         raise ValueError('Canonical integer build_index required')
@@ -133,8 +133,8 @@ def _identity(frame, columns, label):
     return indices
 
 
-def _truth(context, oracle):
-    ids=_identity(oracle,ORACLE,'oracle')
+def _truth(context, oracle, *, expected_project=PROJECT):
+    ids=_identity(oracle,ORACLE,'oracle',expected_project=expected_project)
     if ids!={int(context.build_index.iloc[0])}:
         raise ValueError('Wrong target oracle')
     joined=context.merge(oracle,on=KEY,how='outer',validate='one_to_one',indicator=True)
@@ -252,7 +252,7 @@ def _budget_inputs_with_provider(pre, decision, cost_provider):
     return ids, tuple(estimated.estimated_cost_ms), tuple(rates)
 
 
-def _h2_pair(sel, inputs, model, variant, rho, index):
+def _h2_pair(sel, inputs, model, variant, rho, index, *, project_id=PROJECT):
     if sel.selection_mode == 'fallback_retest_all':
         if sel.fallback_reason not in ('zero_total_predicted_risk','no_positive_prior_cost_history'):
             raise ValueError('Unknown fallback')
@@ -266,16 +266,19 @@ def _h2_pair(sel, inputs, model, variant, rho, index):
     # Preserve five-field seed-v1; common random numbers across retraining arms.
     key=('model='+model,'probability='+variant,f'rho={rho:.2f}',
          'cost_policy=historical_median','observation='+REGIME)
-    pair=pair_h2_budget_comparators_for_build(project_id=PROJECT,build_index=index,condition_key=key,
+    pair=pair_h2_budget_comparators_for_build(project_id=project_id,build_index=index,condition_key=key,
          test_ids=ids,estimated_costs_ms=costs,historical_failure_rates=rates,
          reference_selected_test_ids=sel.selected_test_ids)
     return 'computed',pair
 
 
-def _report_matrix(choices,reports,revealed):
+def _report_matrix(choices,reports,revealed, *, project_id=PROJECT, evidence_v2=False):
     """Descriptive synthetic reports only; stratify existing H2 reporter by arm."""
+    if evidence_v2:
+        from src.tcp_ci.pre_freeze.final_report_evidence_candidate import row_hasher, update_rows
     if set(choices)!=set(revealed): raise ValueError('Incomplete reveal')
     oracle=pd.concat([revealed[i] for i in sorted(revealed)],ignore_index=True)
+    if set(oracle.project_id)!={project_id}: raise ValueError('Report project mismatch')
     by_arm={a:[] for a in ARMS}; status=[]; prob={}; seen=set(); rq2=[]
     lookup={(r['build_index'],r['arm'],r['model'],r['variant'],r['rho']):r for r in reports}
     if len(lookup)!=len(reports): raise ValueError('Duplicate report')
@@ -285,26 +288,32 @@ def _report_matrix(choices,reports,revealed):
             key=(i,c.arm,c.model,c.variant,c.rho)
             if key in seen: raise ValueError('Duplicate choice')
             seen.add(key); r=lookup[key]
-            meta=dict(project=PROJECT,arm=c.arm,model=c.model,probability=c.variant,rho=c.rho,build_index=i)
+            meta=dict(project=project_id,arm=c.arm,model=c.model,probability=c.variant,rho=c.rho,build_index=i)
             status.append(dict(**meta,h2_status=c.h2_status,status=c.status))
             if c.rho==RHOS[0]:
                 g=prob.setdefault((c.arm,c.model,c.variant),dict(y=[],p=[],available=0,skipped=0))
                 if c.selection is None: g['skipped']+=1
                 else:
                     if len(c.candidate_ids)!=len(truth) or set(c.candidate_ids)!=set(truth.index): raise ValueError('RQ1 identity mismatch')
+                    if evidence_v2:
+                        if 'row_hash' not in g: g['row_hash']=row_hasher()
+                        update_rows(g['row_hash'],project_id,i,truth,c.candidate_ids)
                     g['y'].extend(truth.loc[list(c.candidate_ids),'failed'].tolist()); g['p'].extend(c.probabilities); g['available']+=1
             if c.selection is None:
                 if c.h2_status!='INSUFFICIENT_CALIBRATION_SUPPORT' or c.h2_pairing is not None: raise ValueError('Invalid skip')
                 continue
             if c.h2_status=='not_requested': raise ValueError('H2 not enabled')
             rq2.append(dict(r['metrics'],arm=c.arm))
-            by_arm[c.arm].append(SimpleNamespace(project_id=PROJECT,build_index=i,model=c.model,
+            by_arm[c.arm].append(SimpleNamespace(project_id=project_id,build_index=i,model=c.model,
                 probability_variant=c.variant,selected_test_ids=c.selection.selected_test_ids,
                 selection_mode=c.selection.selection_mode,report=r['metrics'],h2_status=c.h2_status,h2_budget_pairing=c.h2_pairing))
     if seen!=set(lookup): raise ValueError('Unexpected report')
     rq1=[]; bins=[]; h2_build=[]; h2_project=[]
     for (a,m,v),g in sorted(prob.items()):
-        meta=dict(project=PROJECT,arm=a,model=m,probability=v,n_available_builds=g['available'],n_skipped_builds=g['skipped'])
+        meta=dict(project=project_id,arm=a,model=m,probability=v,n_available_builds=g['available'],n_skipped_builds=g['skipped'])
+        if evidence_v2:
+            meta['paired_row_sha256']=g['row_hash'].hexdigest() if g['available'] else None
+            meta['paired_row_schema']='rq1-paired-row-identity-label-v1'
         if not g['available']:
             rq1.append(dict(**meta,status='NO_AVAILABLE_PREDICTIONS')); continue
         metrics,b=evaluate_rq1_probability(g['y'],g['p'],n_bins=10)
