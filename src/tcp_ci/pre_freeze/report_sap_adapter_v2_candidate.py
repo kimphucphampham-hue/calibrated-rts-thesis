@@ -1,12 +1,23 @@
 """Read only verified C1 fixture reports. No real IDs or production inference."""
 import math, statistics
 from pathlib import Path
-from src.tcp_ci.pre_freeze.durable_project_candidate import verify_complete,table_read
+from src.tcp_ci.pre_freeze.durable_project_candidate import table_read
+from src.tcp_ci.pre_freeze.execution_storage_candidate import verify_run_complete, verify_archived_fixture
 from src.tcp_ci.pre_freeze.sap_candidate import require
 from src.tcp_ci.pre_freeze.final_report_evidence_candidate import h3_break_even
 
-def extract(path,identity,reg):
-    path=Path(path);man=verify_complete(path,identity); pid=identity['project_id']; schedule=identity['schedule']; cache={}
+def extract(path, identity, reg, *, journal_path):
+    manifest = verify_run_complete(path, identity, journal_path)
+    return _rows(Path(path), identity, reg, manifest)
+
+
+def extract_archive(path, identity, reg):
+    manifest = verify_archived_fixture(path, identity)
+    return _rows(Path(path), identity, reg, manifest)
+
+
+def _rows(path, identity, reg, man):
+    pid=identity['project_id']; schedule=identity['schedule']; cache={}
     def read(n):
         if n not in cache:
             t=table_read(path/n,man['tables'][n]);cache[n]=t.to_dict('records')

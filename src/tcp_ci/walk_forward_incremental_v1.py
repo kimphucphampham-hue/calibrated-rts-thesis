@@ -1,5 +1,7 @@
 """Pre-freeze synthetic-only incremental runner and private ephemeral report spool."""
 from functools import partial
+import hashlib
+from time import perf_counter_ns
 import math
 import pandas as pd
 import numpy as np
@@ -8,6 +10,43 @@ from src.tcp_ci.rq2_cold_start_orchestrator import NO_POSITIVE_HISTORY_ERROR
 from src.tcp_ci.walk_forward_causal_state_v1 import CausalState
 from src.tcp_ci.rq2_cold_start_orchestrator import _select_with_cost_provider
 from src.tcp_ci.walk_forward_pre_freeze_v1 import _budget_inputs_with_provider
+
+class _TemporaryRF:
+    """Private, single-process spool. Never accepts a checkpoint for resume."""
+    def __init__(self, directory, arm, snapshot, stats):
+        if arm not in ('initial','h5','h10','h20') or snapshot.model_name != 'random_forest':
+            raise ValueError('Unexpected RF slot')
+        self.path = directory / ('rf-' + arm + '.pkl')
+        self.stats = stats
+        self.last_development_build_index = snapshot.last_development_build_index
+        self.calibration_support_sufficient = snapshot.calibration_support_sufficient
+        self.feature_columns = snapshot.feature_columns
+        start = perf_counter_ns()
+        with self.path.open('wb') as stream:
+            pickle.dump(snapshot, stream, protocol=5)
+        with self.path.open('rb') as stream:
+            self.digest = self._hash(stream)
+        stats['rf_save_ns'] += perf_counter_ns() - start
+        stats['rf_saves'] += 1
+
+    @staticmethod
+    def _hash(stream):
+        h = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024**2), b''):
+            h.update(chunk)
+        return h.digest()
+
+    def load(self):
+        start = perf_counter_ns()
+        with self.path.open('rb') as stream:
+            if self._hash(stream) != self.digest:
+                raise ValueError('RF spool fingerprint mismatch')
+            stream.seek(0)
+            snapshot = pickle.load(stream)
+        self.stats['rf_load_ns'] += perf_counter_ns() - start
+        self.stats['rf_loads'] += 1
+        return snapshot
+
 
 def _choose_target(state, pre, decision, snapshots, index, config, h2_enabled, *, project_id):
     choices=[]; prediction_cache={}; budget_inputs=None
@@ -30,7 +69,10 @@ def _choose_target(state, pre, decision, snapshots, index, config, h2_enabled, *
             s=snapshots[model,arm]
             if s.last_development_build_index>=index: raise AssertionError('Snapshot overlaps target')
             if id(s) not in prediction_cache:
-                prediction_cache[id(s)]=predict_from_rq1_snapshot(s,pre.loc[:,KEY+list(s.feature_columns)].copy())
+                # Cache by the retained slot, never by a transient unpickled object ID.
+                fitted = s.load() if isinstance(s, _TemporaryRF) else s
+                prediction_cache[id(s)]=predict_from_rq1_snapshot(fitted,pre.loc[:,KEY+list(s.feature_columns)].copy())
+                del fitted
             pred=prediction_cache[id(s)]
             # Canonical one-to-one align, no positional assumptions from prediction API.
             aligned=pre[KEY].merge(pred,on=KEY,how='outer',sort=False,validate='one_to_one',indicator=True)
@@ -59,6 +101,15 @@ def _choose_target(state, pre, decision, snapshots, index, config, h2_enabled, *
                                           tuple(pre.test_id), h2_status, paired))
     frozen=tuple(choices)
     return frozen
+
+def _release_due_snapshots(snapshots, models, refresh_arms):
+    # Refresh is mandatory and errors abort. Keep static and all non-due aliases.
+    for arm in refresh_arms:
+        if arm not in ARMS or ARMS[arm] is None:
+            raise ValueError('Expected a periodic arm')
+        for model in models:
+            del snapshots[model, arm]
+
 
 def _run_incremental(dev, contexts, reveal, *, config=WorkingConfig(), on_fixed=lambda i, choices:None, h2_enabled=False, snapshot_fitter=None, scored_sink=None):
     """Synthetic engineering only. No file loader. Caller reveal is invoked once after all choices."""
@@ -94,6 +145,7 @@ def _run_incremental(dev, contexts, reveal, *, config=WorkingConfig(), on_fixed=
         decision=pre.loc[:,['project_id','build_index','test_id','execution_time_mean_history_ms']].copy()
         fit_arms=[a for a,h in ARMS.items() if j>0 and h is not None and j%h==0]
         if j==0 or fit_arms:
+            _release_due_snapshots(snapshots, config.models, fit_arms)
             features=pd.concat(training_parts,ignore_index=True)
             for model in config.models:
                 # Share initial fit across all four arms; later refreshes are independent per arm.
@@ -103,6 +155,7 @@ def _run_incremental(dev, contexts, reveal, *, config=WorkingConfig(), on_fixed=
                         raise AssertionError('Invalid snapshot')
                     fit_events.append((index,model,arm,snapshot.last_development_build_index))
                     for a in (ARMS if arm=='initial' else [arm]): snapshots[model,a]=snapshot
+            del features, snapshot
         frozen=_choose_target(state,pre,decision,snapshots,index,config,h2_enabled,project_id=v1.PROJECT)
         if scored_sink is None: all_choices[index]=frozen
         on_fixed(index,frozen)
@@ -119,6 +172,7 @@ def _run_incremental(dev, contexts, reveal, *, config=WorkingConfig(), on_fixed=
             reports.extend(target_reports)
         else:
             scored_sink(index,frozen,tuple(target_reports),realized[ORACLE].copy())
+            del frozen, c, target_reports
         remember(pre,state.advance(realized[ORACLE]))
     return fit_events,all_choices,reports
 
@@ -127,6 +181,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import sqlite3
 import pickle
+import zlib
 from src.tcp_ci import walk_forward_pre_freeze_v1 as v1
 
 class _ScoredSpool:
@@ -164,26 +219,36 @@ class _ScoredSpool:
         if not groups or (self._keys is not None and set(groups)!=self._keys): raise ValueError('Changing condition universe')
         with self._db:
             self._db.execute('INSERT INTO oracle VALUES (?,?)',(index,pickle.dumps(oracle,protocol=4)))
-            self._db.executemany('INSERT INTO records VALUES (?,?,?,?,?)',((*k,index,pickle.dumps(group,protocol=4)) for k,group in groups.items()))
+            self._db.executemany('INSERT INTO records VALUES (?,?,?,?,?)',((*k,index,zlib.compress(pickle.dumps(group,protocol=4), level=1)) for k,group in groups.items()))
         self._keys=set(groups); self._schedule.append(index)
     def seal(self,expected_schedule):
         if self._closed or self._sealed or not self._schedule or list(expected_schedule)!=self._schedule: raise ValueError('Incomplete spool schedule')
         self._sealed=True
     def size_bytes(self): return self._path.stat().st_size
+    def _targets(self, key):
+        query = ('SELECT records.target,records.payload,oracle.payload FROM records '
+                 'JOIN oracle USING(target) WHERE model=? AND variant=? AND rho=? ORDER BY target')
+        count = 0
+        for index, payload, truth in self._db.execute(query, key):
+            if count >= len(self._schedule) or self._schedule[count] != index:
+                raise ValueError('Incomplete stratum schedule')
+            count += 1
+            group = pickle.loads(zlib.decompress(payload))
+            if not group:
+                raise ValueError('Empty stratum group')
+            choices, reports = zip(*group)
+            yield index, choices, reports, pickle.loads(truth)
+            del group, choices, reports, payload, truth
+        if count != len(self._schedule):
+            raise ValueError('Incomplete stratum schedule')
+
     def iter_reports(self):
         if self._closed or not self._sealed: raise ValueError('Spool must be sealed')
         for key in sorted(self._keys):
-            choices={}; reports=[]; oracle={}
-            query='SELECT records.target,records.payload,oracle.payload FROM records JOIN oracle USING(target) WHERE model=? AND variant=? AND rho=? ORDER BY target'
-            for index,payload,truth in self._db.execute(query,key):
-                group=pickle.loads(payload); oracle[index]=pickle.loads(truth)
-                choices[index]=tuple(c for c,r in group); reports.extend(r for c,r in group)
-            if list(choices)!=self._schedule: raise ValueError('Incomplete stratum schedule')
-            matrix=v1._report_matrix(choices,reports,oracle,project_id=self._project_id,evidence_v2=self._evidence_v2)
+            matrix = v1._report_targets(self._targets(key), (), self._project_id, self._evidence_v2)
             summary,actual=v1._rq2_summary(matrix)
             rq3,blocks=v1._rq3_common_targets(matrix['status'],actual,self._schedule)
-            # Drop bulky selections and oracle before yielding the single stratum.
-            del choices,reports,oracle,actual,group,payload,truth
+            del actual
             yield key,dict(**matrix,rq2_summary=summary,rq3=rq3,rq3_blocks=blocks)
             del matrix,summary,rq3,blocks
 

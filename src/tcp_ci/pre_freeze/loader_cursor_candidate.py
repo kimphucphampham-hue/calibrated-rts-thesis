@@ -6,6 +6,7 @@ import pandas as pd
 from src.tcp_ci import walk_forward_pre_freeze_v1 as v1
 from src.tcp_ci import walk_forward_incremental_v1 as inc
 from src.tcp_ci.walk_forward_causal_state_v1 import CausalState
+from src.tcp_ci.rq1_fitted_snapshot_prototype import RQ1FittedSnapshot
 from src.tcp_ci.rq2_baseline_pairing import derive_random_seed
 
 FIXTURE_IDS=frozenset(('datasets/synthetic@fixture','datasets/synthetic@fixture2'))
@@ -53,7 +54,7 @@ def receipt(pid,index,pre,choices,*,cost_provider):
         require(pair.failure_history_budget.estimated_cost_ms<=cap and pair.history_duration_budget.estimated_cost_ms<=cap,'history cap exceeded')
     return hashlib.sha256(json.dumps(canonical((pid,index,str(pre.build_id.iloc[0]),tuple(choices))),separators=(',',':'),allow_nan=False).encode()).hexdigest()
 
-def _run_generated_fixture(loader,*,report_sink,on_fixed=lambda i,d:None,evidence_v2=False,attempt_sink=None,history_store=None,attempt_start=None,resource_check=None,spool_root=None):
+def _run_generated_fixture(loader,*,report_sink,on_fixed=lambda i,d:None,evidence_v2=False,attempt_sink=None,history_store=None,attempt_start=None,resource_check=None,spool_root=None,rf_io=None):
     """Reserved generated fixture IDs, bounded size. Full-prefix RAM, not CORE feasibility."""
     pid=loader.project_id
     require(pid in FIXTURE_IDS and 0<loader.total<=(200 if evidence_v2 else 160) and loader.staging_summary()['rows']<=(800 if evidence_v2 else 640) and loader.phase=='READY','generated fixture only')
@@ -74,6 +75,8 @@ def _run_generated_fixture(loader,*,report_sink,on_fixed=lambda i,d:None,evidenc
             if index>loader.development:
                 j=index-loader.development-1; arms=['initial'] if j==0 else [a for a,h in v1.ARMS.items() if h is not None and j%h==0]
                 if arms:
+                    if j:
+                        inc._release_due_snapshots(snapshots, config.models, arms)
                     check('before_prefix')
                     data=pd.concat(training,ignore_index=True) if history_store is None else history_store.materialize(index-1)
                     check('after_prefix')
@@ -89,8 +92,11 @@ def _run_generated_fixture(loader,*,report_sink,on_fixed=lambda i,d:None,evidenc
                             check('after_fit')
                             require(s.project_id==pid and tuple(s.feature_columns)==tuple(v1.F1_ONLY_FEATURES) and s.last_development_build_index==index-1,'snapshot identity/cutoff mismatch')
                             fits.append((index,model,arm,s.last_development_build_index))
+                            if rf_io is not None and model == 'random_forest' and isinstance(s, RQ1FittedSnapshot):
+                                s = inc._TemporaryRF(spool._path.parent, arm, s, rf_io)
+                                check('after_rf_save')
                             for a in (v1.ARMS if arm=='initial' else [arm]): snapshots[model,a]=s
-                    del data
+                    del data, s
                 decision=pre[['project_id','build_index','test_id','execution_time_mean_history_ms']].copy()
                 choices=inc._choose_target(state,pre,decision,snapshots,index,config,True,project_id=pid)
                 digest=receipt(pid,index,pre,choices,cost_provider=lambda:state.estimated_costs(pre))
@@ -105,14 +111,16 @@ def _run_generated_fixture(loader,*,report_sink,on_fixed=lambda i,d:None,evidenc
                         row['metrics']=v1.evaluate_post_selection(realized,c.selection,rho=c.rho,model=c.model,probability=v1.PROBABILITY_COLUMNS[c.variant],cost_policy='historical_median',baseline='risk_density',observation_regime=v1.REGIME)
                     reports.append(row)
                 spool.append(index,choices,tuple(reports),realized[v1.ORACLE].copy())
+                del choices, reports, c
             observed=state.advance(realized[v1.ORACLE]); train=pre[v1.KEY+list(v1.F1_ONLY_FEATURES)].merge(observed[v1.KEY+['failed']],on=v1.KEY,validate='one_to_one',sort=False)
             train['failed']=train.failed.astype('int8'); training.append(train)
             loader.acknowledge_consumed(index,decision_sha256=digest)
             check('after_target')
         require(loader.phase=='DONE' and state.last_index==loader.total,'incomplete cursor')
         # Fitted models are not needed during report materialization.
-        snapshots.clear(); del s, choices, reports
+        snapshots.clear()
         spool.seal(schedule); physical,logical=v1._timing_report(fits,events)
         for key,tables in spool.iter_reports():
             check('before_report_sink'); report_sink(key,tables); check('after_report_sink')
+            del tables
     return fits,physical,logical,receipts

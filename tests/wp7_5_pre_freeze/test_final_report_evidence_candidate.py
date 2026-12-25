@@ -7,7 +7,8 @@ import pytest
 from src.tcp_ci.pre_freeze.final_report_evidence_candidate import row_hasher, update_rows, fit_attempt, h3_break_even
 from src.tcp_ci.pre_freeze.durable_project_candidate import ProjectWriter, verify_complete, table_read, digest
 from src.tcp_ci.pre_freeze.sap_candidate import registry, analyze, SCOPE
-from src.tcp_ci.pre_freeze.report_sap_adapter_v2_candidate import extract
+from src.tcp_ci.pre_freeze.report_sap_adapter_v2_candidate import extract, extract_archive
+from src.tcp_ci.pre_freeze.execution_storage_candidate import AttemptJournal
 from test_walk_forward_raw_loader_candidate import write
 from src.tcp_ci.pre_freeze.walk_forward_raw_loader_candidate import RawProjectLoader, fingerprint
 from src.tcp_ci.pre_freeze.loader_cursor_candidate import _run_generated_fixture
@@ -91,13 +92,15 @@ def test_integrated_optin_report(tmp_path):
         r=pre[v1.KEY].copy()
         for c in v1.PROBABILITY_COLUMNS.values():r[c]=0.0
         return r
+    journal = AttemptJournal(tmp_path/'journal', PID)
     with patch.object(v1,'fit_rq1_snapshot',fake_fit),patch.object(inc,'predict_from_rq1_snapshot',fake_predict):
         with RawProjectLoader(tmp_path/'generated',rec,pins,staging_only=False) as loader,ProjectWriter(tmp_path/'reports',i) as w:
-            fits,physical,logical,receipts=_run_generated_fixture(loader,report_sink=w.sink,evidence_v2=True,attempt_sink=attempts.append)
+            fits,physical,logical,receipts=_run_generated_fixture(loader,report_sink=w.sink,evidence_v2=True,attempt_start=journal.begin,on_fixed=journal.fixed,attempt_sink=lambda e:(attempts.append(e),journal.finish(e)))
             m=w.finish(physical,logical,receipts);p=w.final
     assert len(fits)==len(attempts)==len(physical)==36 and len(receipts)==40 and len(m['tables'])==273
     assert verify_complete(p,i)==m
-    rows=extract(p,i,REG);assert len(rows)==15 and all(all(x is not None for pair in row['pairs'].values() for x in pair) for row in rows[:6]+rows[12:])
+    journal.complete(m,p)
+    rows=extract(p,i,REG,journal_path=journal.path);assert len(rows)==15 and all(all(x is not None for pair in row['pairs'].values() for x in pair) for row in rows[:6]+rows[12:])
     assert all(r['reason']=='NO_H2_COMPUTED_TARGETS' for r in rows[6:12])
     assert all(r['pair_evidence']=='EXACT_ROW_IDENTITY_LABEL_DIGEST' for r in rows[:6])
     # Derive the expected digest independently from generated raw identities/labels.
@@ -108,13 +111,13 @@ def test_integrated_optin_report(tmp_path):
     assert all(r['paired_row_sha256']==h.hexdigest() for r in rows[:6])
     assert all(r['break_even_seconds']==-r['additional_snapshot_seconds'] and r['pairs']['block_variance']==(0.,0.) for r in rows[12:])
     assert [r['n_refresh_attempts'] for r in rows[12:]]==[7,3,1]
-    out=analyze(rows,REG,scope=SCOPE);assert all(x['holm_p']==1 and not x['confirmatory_claim'] for x in out['contrasts'])
+    out=analyze(rows,REG,scope=SCOPE,expected_projects=[PID]);assert all(x['holm_p']==1 and not x['confirmatory_claim'] for x in out['contrasts'])
     print('R3_D1_REPORT_EVIDENCE=PASS; 40 targets / 36 stub attempts / 273 payloads / 9 defined fixture slots / 6 H2 zero-risk N/A / NO INFERENCE',flush=True)
 
 def test_legacy_report_rejected(tmp_path):
     with zipfile.ZipFile(ROOT/'SANDBOX_PERSISTED_REPORT.fixture') as z:z.extractall(tmp_path)
     m=json.loads((tmp_path/'MANIFEST.json').read_text())
-    with pytest.raises(ValueError,match='H1 paired-row digest'):extract(tmp_path,m['identity'],REG)
+    with pytest.raises(ValueError,match='H1 paired-row digest'):extract_archive(tmp_path,m['identity'],REG)
 
 
 def test_cursor_failed_attempt_before_target_reveal(tmp_path):

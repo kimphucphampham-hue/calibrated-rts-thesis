@@ -17,7 +17,7 @@ from src.tcp_ci.rq2_cost_adapter import estimate_build_costs
 from src.tcp_ci.rq2_h2_budget_pairing import pair_h2_budget_comparators_for_build
 
 
-from src.tcp_ci.rq2_h2_postselection_reporting import report_h2_prototype_steps
+from src.tcp_ci.rq2_h2_postselection_reporting import report_h2_prototype_steps, _score_h2, _pool_h2
 
 
 from src.tcp_ci.rq1_evaluator import evaluate_rq1_probability
@@ -274,16 +274,30 @@ def _h2_pair(sel, inputs, model, variant, rho, index, *, project_id=PROJECT):
 
 def _report_matrix(choices,reports,revealed, *, project_id=PROJECT, evidence_v2=False):
     """Descriptive synthetic reports only; stratify existing H2 reporter by arm."""
-    if evidence_v2:
-        from src.tcp_ci.pre_freeze.final_report_evidence_candidate import row_hasher, update_rows
     if set(choices)!=set(revealed): raise ValueError('Incomplete reveal')
     oracle=pd.concat([revealed[i] for i in sorted(revealed)],ignore_index=True)
-    if set(oracle.project_id)!={project_id}: raise ValueError('Report project mismatch')
+    targets=((i, cs, (), revealed[i]) for i,cs in sorted(choices.items()))
+    return _report_targets(targets, reports, project_id, evidence_v2, oracle)
+
+
+def _report_targets(targets, reports, project_id, evidence_v2, oracle=None):
+    """A full oracle is supplied only by the in-memory reference path."""
+    if evidence_v2:
+        from src.tcp_ci.pre_freeze.final_report_evidence_candidate import row_hasher, update_rows
     by_arm={a:[] for a in ARMS}; status=[]; prob={}; seen=set(); rq2=[]
-    lookup={(r['build_index'],r['arm'],r['model'],r['variant'],r['rho']):r for r in reports}
-    if len(lookup)!=len(reports): raise ValueError('Duplicate report')
-    for i,cs in sorted(choices.items()):
-        truth=revealed[i].set_index('test_id',verify_integrity=True)
+    scored={a:([],[]) for a in ARMS}
+    lookup={}
+    def register(rows):
+        for r in rows:
+            key=(r['build_index'],r['arm'],r['model'],r['variant'],r['rho'])
+            if key in lookup: raise ValueError('Duplicate report')
+            lookup[key]=r
+    register(reports)
+    for i,cs,target_reports,target in targets:
+        if set(target.project_id)!={project_id}: raise ValueError('Report project mismatch')
+        if oracle is None:
+            register(target_reports)
+        truth=target.set_index('test_id',verify_integrity=True)
         for c in cs:
             key=(i,c.arm,c.model,c.variant,c.rho)
             if key in seen: raise ValueError('Duplicate choice')
@@ -307,6 +321,19 @@ def _report_matrix(choices,reports,revealed, *, project_id=PROJECT, evidence_v2=
             by_arm[c.arm].append(SimpleNamespace(project_id=project_id,build_index=i,model=c.model,
                 probability_variant=c.variant,selected_test_ids=c.selection.selected_test_ids,
                 selection_mode=c.selection.selection_mode,report=r['metrics'],h2_status=c.h2_status,h2_budget_pairing=c.h2_pairing))
+        if oracle is None:
+            # Only the current target owns pairing objects. Retain output rows,
+            # not nested selections, oracle frames or intermediate reports.
+            if seen!=set(lookup): raise ValueError('Unexpected report')
+            seen.clear()
+            lookup.clear()
+            for arm, steps in by_arm.items():
+                if steps:
+                    rows, states = _score_h2(steps, target)
+                    scored[arm][0].extend(rows)
+                    scored[arm][1].extend(states)
+                    steps.clear()
+            del cs, target_reports, target, truth, c
     if seen!=set(lookup): raise ValueError('Unexpected report')
     rq1=[]; bins=[]; h2_build=[]; h2_project=[]
     for (a,m,v),g in sorted(prob.items()):
@@ -319,8 +346,8 @@ def _report_matrix(choices,reports,revealed, *, project_id=PROJECT, evidence_v2=
         metrics,b=evaluate_rq1_probability(g['y'],g['p'],n_bins=10)
         rq1.append(dict(**meta,status='PARTIAL' if g['skipped'] else 'AVAILABLE',**metrics)); bins.append(b.assign(**meta))
     for arm,steps in by_arm.items():
-        if steps:
-            out=report_h2_prototype_steps(steps,oracle)
+        if steps or scored[arm][1]:
+            out=report_h2_prototype_steps(steps,oracle) if oracle is not None else _pool_h2(*scored.pop(arm))
             if not out.build_metrics.empty: h2_build.append(out.build_metrics.assign(arm=arm))
             if not out.project_metrics.empty: h2_project.append(out.project_metrics.assign(arm=arm))
     def combine(items): return pd.concat(items,ignore_index=True) if items else pd.DataFrame()

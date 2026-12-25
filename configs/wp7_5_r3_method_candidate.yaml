@@ -393,7 +393,7 @@ governance:
   formal_execution_authorization: false
 runtime_schema: NOT_IMPLEMENTED_DO_NOT_EXECUTE
 loader:
-  status: NOT_IMPLEMENTED
+  status: STAGING_IMPLEMENTED_PRODUCTION_NOT_AUTHORIZED
   raw_root: data/raw/tcp_ci/main_dataset
   split_root: data/processed/tcp_ci/core_split
   source_of_truth:

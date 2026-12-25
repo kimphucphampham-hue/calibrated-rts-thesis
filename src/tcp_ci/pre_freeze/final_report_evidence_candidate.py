@@ -42,7 +42,13 @@ def fit_attempt(fitter, data, *, model, arm, index, config, events, attempt_sink
         require(type(elapsed) is int and elapsed >= inner[0]['snapshot_total_ns'] >= 0, 'attempt timing interval mismatch')
     except BaseException as exc:
         elapsed = clock() - start
-        attempt_sink(dict(model=model, arm=arm, target_build_index=index, cutoff=index-1, attempt_status='FAILED_ABORTED', attempt_elapsed_ns=elapsed, error_type=type(exc).__name__))
+        status = 'FAILED_ABORTED'
+        if isinstance(exc, ValueError) and str(exc) in (
+            'Training data must contain both target classes.',
+            'Initial model-fit partition is below the configured minimum_model_fit_builds.',
+        ):
+            status = 'BASE_FIT_PREREQUISITE_FAILED'
+        attempt_sink(dict(model=model, arm=arm, target_build_index=index, cutoff=index-1, attempt_status=status, attempt_elapsed_ns=elapsed, error_type=type(exc).__name__))
         raise
     attempt = dict(model=model, arm=arm, target_build_index=index, cutoff=index-1, attempt_status=status, attempt_elapsed_ns=elapsed)
     attempt_sink(attempt.copy())

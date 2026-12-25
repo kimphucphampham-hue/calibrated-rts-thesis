@@ -111,7 +111,7 @@ def test_fixture_integration(tmp_path):
     ev=entries(jpath);assert len(ev)==114 and ev[-1]['kind']=='PROJECT_COMPLETE'
     assert sum(e['kind']=='ATTEMPT_STARTED' for e in ev)==sum(e['kind']=='ATTEMPT_FINISHED' for e in ev)==36
     assert sum(e['kind']=='TARGET_FIXED' for e in ev)==40
-    rows=extract(path,i,REG);assert len(rows)==15 and all(r['pair_evidence']=='EXACT_ROW_IDENTITY_LABEL_DIGEST' for r in rows[:6]);assert all(r['pairs']['block_variance']==(0.,0.) for r in rows[12:])
+    rows=extract(path,i,REG,journal_path=jpath);assert len(rows)==15 and all(r['pair_evidence']=='EXACT_ROW_IDENTITY_LABEL_DIGEST' for r in rows[:6]);assert all(r['pairs']['block_variance']==(0.,0.) for r in rows[12:])
     first=next(x for x in ev if x['kind']=='TARGET_FIXED'); f=jpath/('%06d.json'%first['seq']); saved=f.read_bytes(); first['body']['decision_sha256']='b'*64; f.write_text(json.dumps(first))
     with pytest.raises(ValueError,match='journal/report'):verify_run_complete(path,i,jpath)
     f.write_bytes(saved)

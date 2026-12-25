@@ -133,7 +133,7 @@ class AttemptJournal:
 
     def finish(self,event):
         require(self.active==(event['target_build_index'],event['model'],event['arm']) and event['cutoff']==self.active[0]-1,'attempt journal mismatch')
-        require(event['attempt_status'] in ('SUCCESS','INSUFFICIENT_CALIBRATION_SUPPORT','FAILED_ABORTED') and type(event['attempt_elapsed_ns']) is int and event['attempt_elapsed_ns']>=0,'invalid attempt status/time')
+        require(event['attempt_status'] in ('SUCCESS','INSUFFICIENT_CALIBRATION_SUPPORT','FAILED_ABORTED','BASE_FIT_PREREQUISITE_FAILED') and type(event['attempt_elapsed_ns']) is int and event['attempt_elapsed_ns']>=0,'invalid attempt status/time')
         self._write('ATTEMPT_FINISHED',event);self.active=None
 
     def fixed(self,index,receipt):
@@ -190,13 +190,14 @@ def run_fixture(loader, identity, output, work, journal_path, *, budget=None):
         with PrefixStore(work/'training.sqlite',loader.project_id) as store, ProjectWriter(output,identity) as writer:
             def check(stage,spool):
                 budget.check(stage,spool.parent,loader_work,writer.tmp,j.path)
-            fits,physical,logical,receipts=_run_generated_fixture(loader,report_sink=writer.sink,evidence_v2=True,attempt_sink=j.finish,attempt_start=j.begin,on_fixed=j.fixed,history_store=store,resource_check=check,spool_root=work)
+            rf_io = dict(rf_save_ns=0, rf_load_ns=0, rf_saves=0, rf_loads=0)
+            fits,physical,logical,receipts=_run_generated_fixture(loader,report_sink=writer.sink,evidence_v2=True,attempt_sink=j.finish,attempt_start=j.begin,on_fixed=j.fixed,history_store=store,resource_check=check,spool_root=work,rf_io=rf_io)
             manifest=writer.finish(physical,logical,receipts)
             require(verify_complete(writer.final,identity)==manifest,'publication verification mismatch')
             budget.check('after_report',loader_work,writer.final,j.path)
         j.complete(manifest,writer.final)
         require(verify_run_complete(writer.final,identity,j.path)==manifest,'joint completion mismatch')
-        return manifest,writer.final,dict(history_rows=store.count,history_builds=store.last,history_db_bytes=store.path.stat().st_size,fit_attempts=len(fits),receipts=len(receipts),sampled_rss_highwater_bytes=budget.max_rss,sampled_storage_bytes=budget.max_sampled_bytes)
+        return manifest,writer.final,dict(history_rows=store.count,history_builds=store.last,history_db_bytes=store.path.stat().st_size,fit_attempts=len(fits),receipts=len(receipts),sampled_rss_highwater_bytes=budget.max_rss,sampled_storage_bytes=budget.max_sampled_bytes,**rf_io)
     except BaseException as exc:
         if not j.done: j.abort(exc)
         raise
@@ -204,3 +205,12 @@ def run_fixture(loader, identity, output, work, journal_path, *, budget=None):
 
 def run_core(*args,**kwargs):
     raise PermissionError('CORE execution_authorized=false; no real execution entrypoint')
+
+
+def verify_archived_fixture(path, identity):
+    """Only the immutable standalone C1 archive predates execution journals."""
+    manifest = verify_complete(path, identity)
+    require(sha(Path(path)/'MANIFEST.json') ==
+            '9dfe1850ed53c780c914b4bb6fb5b7503294b0d751fa2ffa87accbb253f75583',
+            'not the standalone fixture')
+    return manifest

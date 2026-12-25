@@ -33,7 +33,7 @@ class H2PrototypeReports:
     project_metrics: pd.DataFrame
 
 
-def _oracle_for_build(oracle: pd.DataFrame, project: str, index: int) -> pd.DataFrame:
+def _oracle_positions(oracle: pd.DataFrame) -> dict:
     required = {"project_id", "build_id", "build_index", "test_id", "failed", "execution_time_ms"}
     if not isinstance(oracle, pd.DataFrame) or not required.issubset(oracle.columns):
         raise ValueError("H2 oracle requires full canonical identity and post-execution columns.")
@@ -45,8 +45,15 @@ def _oracle_for_build(oracle: pd.DataFrame, project: str, index: int) -> pd.Data
         raise ValueError("Invalid H2 oracle build indices.")
     if oracle.duplicated(["project_id", "build_index", "test_id"]).any():
         raise ValueError("Duplicate H2 oracle build/test identity.")
-    mask = oracle["project_id"].astype(str).eq(project) & (idx == index)
-    frame = oracle.loc[mask].copy()
+    # Validate once per report. Positional groups retain the original summation order.
+    return oracle.groupby([oracle["project_id"].astype(str).to_numpy(), idx], sort=False).indices
+
+
+def _oracle_for_build(oracle, positions, project, index):
+    rows = positions.get((project, index))
+    if rows is None:
+        raise ValueError("Missing or ambiguous H2 build oracle identity.")
+    frame = oracle.iloc[rows]
     if frame.empty or frame["build_id"].astype(str).nunique() != 1:
         raise ValueError("Missing or ambiguous H2 build oracle identity.")
     return frame
@@ -80,7 +87,8 @@ def _score_one(*, common: dict, baseline: str, role: str, repetition: int,
                oracle_ids: tuple[str, ...], failures: np.ndarray,
                durations: np.ndarray) -> dict:
     selected_ids = _require_selection(selected, oracle_ids)
-    mask = np.array([v in set(selected_ids) for v in oracle_ids], dtype=bool)
+    selected_set = set(selected_ids)
+    mask = np.array([v in selected_set for v in oracle_ids], dtype=bool)
     actual_ms = float(np.sum(durations[mask]))
     full_ms = float(np.sum(durations))
     failed_total = int(np.sum(failures))
@@ -123,8 +131,14 @@ def report_h2_prototype_steps(steps: Sequence, oracle: pd.DataFrame) -> H2Protot
     users must carry project-level estimates into separately specified inference.
     For non-applicable fallback builds, add status rows, NEVER synthetic budgets.
     """
+    return _pool_h2(*_score_h2(steps, oracle))
+
+
+def _score_h2(steps, oracle):
+    """Score rows in input order. Never aggregate a partial schedule."""
     if not isinstance(steps, (tuple, list)) or not steps:
         raise ValueError("Nonempty H2 steps required.")
+    positions = _oracle_positions(oracle)
     scored = []
     statuses = []
     seen = set()
@@ -147,7 +161,7 @@ def report_h2_prototype_steps(steps: Sequence, oracle: pd.DataFrame) -> H2Protot
         if key in seen:
             raise ValueError("Duplicate H2 build/condition step.")
         seen.add(key)
-        frame = _oracle_for_build(oracle, project, build_index)
+        frame = _oracle_for_build(oracle, positions, project, build_index)
         ids, failed, times = _truth(frame)
         if int(report["n_tests"]) != len(ids):
             raise ValueError("H2 scorer/report candidate count mismatch.")
@@ -229,6 +243,11 @@ def report_h2_prototype_steps(steps: Sequence, oracle: pd.DataFrame) -> H2Protot
         if seen_reps != set(range(30)):
             raise ValueError("Incomplete H2 Random repetitions.")
 
+    return scored, statuses
+
+
+def _pool_h2(scored, statuses):
+    """Original full-schedule reductions, including fallback denominators."""
     status_frame = pd.DataFrame(statuses)
     build_frame = pd.DataFrame(scored)
     if build_frame.empty:

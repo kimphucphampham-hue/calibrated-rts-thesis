@@ -5,7 +5,7 @@ import yaml
 import numpy as np
 
 SCOPE='GENERATED_FIXTURE_ONLY'
-CONFIG_SHA='0705dd8b3493908a8188d72b0b26331e143e568800c3b70e50c18e49f211beb5'
+CONFIG_SHA='d29e940837082ece4d3d17d274ef9a1d029fb6cb041c0f32946ea1aab22d46e7'
 FAMILIES={'RQ1':6,'RQ2':6,'RQ3':3}
 
 def require(ok,msg):
@@ -68,7 +68,7 @@ def component(pairs,rq,cid,metric,assumptions_ok):
         if assumptions_ok:r.update(signed_rank(d),testable=True)
     return r
 
-def analyze(rows,reg,*,scope,assumptions_ok=False):
+def analyze(rows,reg,*,scope,expected_projects,assumptions_ok=False):
     """Rows: one normalized paired project/contrast; missing components explicit.
     Only generated IDs permitted; test p-values are synthetic mechanics, not evidence.
     Gate fields: RQ1 rank differences; RQ2 reference FR; RQ3 FR difference and B.
@@ -81,6 +81,9 @@ def analyze(rows,reg,*,scope,assumptions_ok=False):
         require(set(r['pairs'])==set(lookup[cid]['metrics']),'component inventory')
         for pair in r['pairs'].values():require(isinstance(pair,(tuple,list)) and len(pair)==2,'bad metric pair');number(pair[0]);number(pair[1])
         groups[cid][p]=r;projects.add(p)
+    expected = tuple(expected_projects)
+    require(expected and len(expected) == len(set(expected)) and set(expected) == projects,
+            'unexpected project inventory')
     require(len(projects)<=10 and all(set(v)==projects for v in groups.values()),'explicit full project/contrast inventory required')
     out=[]
     for c in reg:
