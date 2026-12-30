@@ -1,5 +1,6 @@
 """Pre-freeze synthetic-only incremental runner and private ephemeral report spool."""
 from functools import partial
+from src.tcp_ci.rq2_h2_budget_pairing import _prepare_h2
 import hashlib
 from time import perf_counter_ns
 import math
@@ -51,6 +52,8 @@ class _TemporaryRF:
 def _choose_target(state, pre, decision, snapshots, index, config, h2_enabled, *, project_id):
     choices=[]; prediction_cache={}; budget_inputs=None
     prepared_costs=None
+    prepared_h2=None
+    candidate_ids=tuple(pre.test_id)
     cost_error=None
     def cost_provider():
         nonlocal prepared_costs,cost_error
@@ -84,6 +87,7 @@ def _choose_target(state, pre, decision, snapshots, index, config, h2_enabled, *
                 if skipped and not np.isnan(p).all(): raise ValueError('Invalid skipped calibration probabilities')
                 if not skipped and (not np.isfinite(p).all() or ((p<0)|(p>1)).any()):
                     raise ValueError('Invalid probability vector')
+                probabilities=() if skipped else tuple(float(x) for x in p)
                 for rho in config.rho:
                     sel=None if skipped else _select_with_cost_provider(decision,cost_provider,p,rho)
                     h2_status, paired = 'not_requested', None
@@ -93,12 +97,14 @@ def _choose_target(state, pre, decision, snapshots, index, config, h2_enabled, *
                         elif sel.selection_mode == 'fallback_retest_all':
                             h2_status, paired = _h2_pair(sel,None,model,variant,rho,index,project_id=project_id)
                         else:
-                            if budget_inputs is None: budget_inputs=_budget_inputs_with_provider(pre,decision,cost_provider)
-                            h2_status, paired = _h2_pair(sel,budget_inputs,model,variant,rho,index,project_id=project_id)
+                            if budget_inputs is None:
+                                budget_inputs=_budget_inputs_with_provider(pre,decision,cost_provider)
+                                prepared_h2=_prepare_h2(project_id,index,*budget_inputs)
+                            h2_status, paired = _h2_pair(sel,budget_inputs,model,variant,rho,index,
+                                                         project_id=project_id,prepared=prepared_h2)
                     choices.append(Choice(arm,model,variant,rho,s.last_development_build_index,
                                           'INSUFFICIENT_CALIBRATION_SUPPORT' if skipped else 'computed',sel,
-                                          () if skipped else tuple(float(x) for x in p),
-                                          tuple(pre.test_id), h2_status, paired))
+                                          probabilities, candidate_ids, h2_status, paired))
     frozen=tuple(choices)
     return frozen
 
@@ -242,15 +248,23 @@ class _ScoredSpool:
         if count != len(self._schedule):
             raise ValueError('Incomplete stratum schedule')
 
-    def iter_reports(self):
+    def iter_reports(self, *, stream_h2=False):
         if self._closed or not self._sealed: raise ValueError('Spool must be sealed')
         for key in sorted(self._keys):
-            matrix = v1._report_targets(self._targets(key), (), self._project_id, self._evidence_v2)
+            groups = None
+            if stream_h2:
+                from src.tcp_ci.pre_freeze.h2_groups_candidate import H2Groups
+                groups = H2Groups(self._db)
+            matrix = v1._report_targets(self._targets(key), (), self._project_id,
+                                        self._evidence_v2, groups=groups)
             summary,actual=v1._rq2_summary(matrix)
             rq3,blocks=v1._rq3_common_targets(matrix['status'],actual,self._schedule)
             del actual
             yield key,dict(**matrix,rq2_summary=summary,rq3=rq3,rq3_blocks=blocks)
             del matrix,summary,rq3,blocks
+            if stream_h2:
+                with self._db:
+                    self._db.execute('DROP TABLE h2_rows')
 
 
 def run_partitioned_synthetic(dev, contexts, reveal, *, report_sink, config=WorkingConfig(), on_fixed=lambda i, choices: None):

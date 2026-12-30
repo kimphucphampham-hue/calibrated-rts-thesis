@@ -54,8 +54,11 @@ def receipt(pid,index,pre,choices,*,cost_provider):
         require(pair.failure_history_budget.estimated_cost_ms<=cap and pair.history_duration_budget.estimated_cost_ms<=cap,'history cap exceeded')
     return hashlib.sha256(json.dumps(canonical((pid,index,str(pre.build_id.iloc[0]),tuple(choices))),separators=(',',':'),allow_nan=False).encode()).hexdigest()
 
-def _run_generated_fixture(loader,*,report_sink,on_fixed=lambda i,d:None,evidence_v2=False,attempt_sink=None,history_store=None,attempt_start=None,resource_check=None,spool_root=None,rf_io=None):
+def _run_generated_fixture(loader,*,report_sink,on_fixed=lambda i,d:None,evidence_v2=False,attempt_sink=None,history_store=None,attempt_start=None,resource_check=None,spool_root=None,rf_io=None,stream_h2=False,grouped_rf=False):
     """Reserved generated fixture IDs, bounded size. Full-prefix RAM, not CORE feasibility."""
+    from functools import partial
+    from shutil import rmtree
+    require(type(grouped_rf) is bool and (not grouped_rf or (evidence_v2 and rf_io is not None)), 'generated RF requires v2 spool')
     pid=loader.project_id
     require(pid in FIXTURE_IDS and 0<loader.total<=(200 if evidence_v2 else 160) and loader.staging_summary()['rows']<=(800 if evidence_v2 else 640) and loader.phase=='READY','generated fixture only')
     if evidence_v2:
@@ -86,7 +89,16 @@ def _run_generated_fixture(loader,*,report_sink,on_fixed=lambda i,d:None,evidenc
                             if evidence_v2:
                                 check('before_fit')
                                 if attempt_start is not None: attempt_start(index,model,arm)
-                                s=fit_attempt(v1.fit_rq1_snapshot,data,model=model,arm=arm,index=index,config=cfg,events=events,attempt_sink=attempt_sink)
+                                fitter = v1.fit_rq1_snapshot
+                                if grouped_rf and model == 'random_forest':
+                                    require(arm in ('initial', 'h5', 'h10', 'h20'), 'RF arm')
+                                    root = spool._path.parent / ('groups-' + arm)
+                                    # Only the due arm has been released. Initial may still be shared.
+                                    if root.exists():
+                                        rmtree(root)
+                                    root.mkdir()
+                                    fitter = partial(fitter, _generated_rf_root=root)
+                                s=fit_attempt(fitter,data,model=model,arm=arm,index=index,config=cfg,events=events,attempt_sink=attempt_sink)
                             else:
                                 s=v1.fit_rq1_snapshot(data,model_name=model,timing_sink=events.append,**cfg)
                             check('after_fit')
@@ -118,9 +130,15 @@ def _run_generated_fixture(loader,*,report_sink,on_fixed=lambda i,d:None,evidenc
             check('after_target')
         require(loader.phase=='DONE' and state.last_index==loader.total,'incomplete cursor')
         # Fitted models are not needed during report materialization.
+        for slot in set(s for s in snapshots.values() if isinstance(s, inc._TemporaryRF)):
+            slot.path.unlink()
         snapshots.clear()
+        if grouped_rf:
+            for root in spool._path.parent.glob('groups-*'):
+                rmtree(root)
+        del state, training, current, pre, realized, observed, train
         spool.seal(schedule); physical,logical=v1._timing_report(fits,events)
-        for key,tables in spool.iter_reports():
+        for key,tables in spool.iter_reports(stream_h2=stream_h2):
             check('before_report_sink'); report_sink(key,tables); check('after_report_sink')
             del tables
     return fits,physical,logical,receipts

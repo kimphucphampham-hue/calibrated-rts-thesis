@@ -252,7 +252,7 @@ def _budget_inputs_with_provider(pre, decision, cost_provider):
     return ids, tuple(estimated.estimated_cost_ms), tuple(rates)
 
 
-def _h2_pair(sel, inputs, model, variant, rho, index, *, project_id=PROJECT):
+def _h2_pair(sel, inputs, model, variant, rho, index, *, project_id=PROJECT, prepared=None):
     if sel.selection_mode == 'fallback_retest_all':
         if sel.fallback_reason not in ('zero_total_predicted_risk','no_positive_prior_cost_history'):
             raise ValueError('Unknown fallback')
@@ -268,7 +268,7 @@ def _h2_pair(sel, inputs, model, variant, rho, index, *, project_id=PROJECT):
          'cost_policy=historical_median','observation='+REGIME)
     pair=pair_h2_budget_comparators_for_build(project_id=project_id,build_index=index,condition_key=key,
          test_ids=ids,estimated_costs_ms=costs,historical_failure_rates=rates,
-         reference_selected_test_ids=sel.selected_test_ids)
+         reference_selected_test_ids=sel.selected_test_ids, _prepared=prepared)
     return 'computed',pair
 
 
@@ -280,7 +280,7 @@ def _report_matrix(choices,reports,revealed, *, project_id=PROJECT, evidence_v2=
     return _report_targets(targets, reports, project_id, evidence_v2, oracle)
 
 
-def _report_targets(targets, reports, project_id, evidence_v2, oracle=None):
+def _report_targets(targets, reports, project_id, evidence_v2, oracle=None, *, groups=None):
     """A full oracle is supplied only by the in-memory reference path."""
     if evidence_v2:
         from src.tcp_ci.pre_freeze.final_report_evidence_candidate import row_hasher, update_rows
@@ -330,7 +330,11 @@ def _report_targets(targets, reports, project_id, evidence_v2, oracle=None):
             for arm, steps in by_arm.items():
                 if steps:
                     rows, states = _score_h2(steps, target)
-                    scored[arm][0].extend(rows)
+                    if groups is None:
+                        scored[arm][0].extend(rows)
+                    else:
+                        groups.append(arm, rows)
+                    del rows
                     scored[arm][1].extend(states)
                     steps.clear()
             del cs, target_reports, target, truth, c
@@ -347,6 +351,9 @@ def _report_targets(targets, reports, project_id, evidence_v2, oracle=None):
         rq1.append(dict(**meta,status='PARTIAL' if g['skipped'] else 'AVAILABLE',**metrics)); bins.append(b.assign(**meta))
     for arm,steps in by_arm.items():
         if steps or scored[arm][1]:
+            if groups is not None:
+                h2_project.extend(groups.project(arm, scored[arm][1]))
+                continue
             out=report_h2_prototype_steps(steps,oracle) if oracle is not None else _pool_h2(*scored.pop(arm))
             if not out.build_metrics.empty: h2_build.append(out.build_metrics.assign(arm=arm))
             if not out.project_metrics.empty: h2_project.append(out.project_metrics.assign(arm=arm))
@@ -361,7 +368,7 @@ def _report_targets(targets, reports, project_id, evidence_v2, oracle=None):
                 row[metric+'_repeat_mean']=g[metric].mean(); row[metric+'_defined_repeats']=int(g[metric].notna().sum())
             random.append(row)
     return dict(rq1=pd.DataFrame(rq1),bins=combine(bins),rq2=pd.DataFrame(rq2),status=pd.DataFrame(status),
-         h2_build=combine(h2_build),h2_project=hp,random_project=pd.DataFrame(random))
+         h2_build=groups if groups is not None and groups.keys else combine(h2_build),h2_project=hp,random_project=pd.DataFrame(random))
 
 
 def _timing_report(fits,events):

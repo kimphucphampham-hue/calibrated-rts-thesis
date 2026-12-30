@@ -104,6 +104,10 @@ def random_matched_count(
         key=lambda i: ids[i],
     )
 
+    return _sample_count(ids, costs, canonical_order, k, seed)
+
+
+def _sample_count(ids, costs, canonical_order, k, seed):
     rng = np.random.default_rng(int(seed))
 
     sampled_positions = rng.choice(
@@ -135,7 +139,11 @@ def _budgeted_add(spent: Fraction, cost: float, budget: float):
     double rounding. Convert only the prospective total for comparison;
     overflow cannot be affordable under a finite cap.
     """
-    candidate = spent + Fraction.from_float(float(cost))
+    return _add_exact(spent, Fraction.from_float(float(cost)), budget)
+
+
+def _add_exact(spent, exact_cost, budget):
+    candidate = spent + exact_cost
     try:
         affordable = float(candidate) <= budget
     except OverflowError:
@@ -180,6 +188,10 @@ def random_matched_budget(
         key=lambda i: ids[i],
     )
 
+    return _sample_budget(ids, costs, canonical, budget, seed)
+
+
+def _sample_budget(ids, costs, canonical, budget, seed, exact=None):
     rng = np.random.default_rng(int(seed))
     positions = rng.permutation(len(ids))
 
@@ -188,9 +200,8 @@ def random_matched_budget(
 
     for position in positions:
         i = canonical[int(position)]
-        cost = float(costs[i])
-
-        candidate = _budgeted_add(spent, cost, budget)
+        candidate = (_budgeted_add(spent, costs[i], budget) if exact is None
+                     else _add_exact(spent, exact[i], budget))
         if candidate is not None:
             selected.append(i)
             spent = candidate

@@ -21,7 +21,7 @@ from src.tcp_ci.rq2_baseline_pairing import (
 )
 from src.tcp_ci.rq2_baselines import (
     BaselineResult,
-    _budgeted_add,
+    _budgeted_add, retest_all,
     failure_history_select,
     history_duration_select,
 )
@@ -38,6 +38,31 @@ class H2BudgetPairedBuild:
     failure_history_budget_utilization: float
     history_duration_budget_utilization: float
     h2_primary_rho: bool
+
+
+@dataclass(frozen=True)
+class _PreparedH2:
+    """One target only. No probabilities, decisions, budgets, RNG or oracle."""
+    identity: tuple
+    rates: tuple
+    full: BaselineResult
+    order: tuple
+    exact: tuple
+    failure: tuple
+    duration: tuple
+
+
+def _prepare_h2(project, index, ids, costs, rates):
+    ids, costs, rates = tuple(ids), tuple(costs), tuple(rates)
+    full = retest_all(ids, costs)
+    positions = {v: i for i, v in enumerate(ids)}
+    return _PreparedH2(
+        (project, index, ids, costs), rates, full,
+        tuple(positions[v] for v in full.selected_test_ids),
+        tuple(Fraction.from_float(float(c)) for c in costs),
+        failure_history_select(ids, costs, rates, k=len(ids)).selected_test_ids,
+        history_duration_select(ids, costs, rates, k=len(ids)).selected_test_ids,
+    )
 
 
 def _pack_ranked_ids(
@@ -75,6 +100,7 @@ def pair_h2_budget_comparators_for_build(
     historical_failure_rates: Sequence[float],
     reference_selected_test_ids: Sequence[str],
     base_seed: int = WORKING_BASE_SEED,
+    _prepared=None,
 ) -> H2BudgetPairedBuild:
     """Pair cost-capped Random (30x) and both historical rankings.
 
@@ -98,7 +124,7 @@ def pair_h2_budget_comparators_for_build(
         estimated_costs_ms=estimated_costs_ms,
         reference_selected_test_ids=reference_selected_test_ids,
         include_budget_sensitivity=True,
-        base_seed=base_seed,
+        base_seed=base_seed, _prepared=_prepared,
     )
     ids = tuple(test_ids)
     costs = tuple(float(v) for v in estimated_costs_ms)
@@ -106,12 +132,17 @@ def pair_h2_budget_comparators_for_build(
 
     # Both existing historical selectors validate finite [0,1] rates and
     # preserve their own deterministic ranking / test-id tie break.
-    failure_ranked = failure_history_select(
-        ids, costs, historical_failure_rates, k=len(ids)
-    ).selected_test_ids
-    duration_ranked = history_duration_select(
-        ids, costs, historical_failure_rates, k=len(ids)
-    ).selected_test_ids
+    if _prepared is None:
+        failure_ranked = failure_history_select(
+            ids, costs, historical_failure_rates, k=len(ids)
+        ).selected_test_ids
+        duration_ranked = history_duration_select(
+            ids, costs, historical_failure_rates, k=len(ids)
+        ).selected_test_ids
+    else:
+        if tuple(historical_failure_rates) != _prepared.rates:
+            raise ValueError("Prepared H2 history mismatch")
+        failure_ranked, duration_ranked = _prepared.failure, _prepared.duration
     lookup = dict(zip(ids, costs))
     failure_result = _pack_ranked_ids(
         failure_ranked, lookup, budget, "failure_history_matched_budget"

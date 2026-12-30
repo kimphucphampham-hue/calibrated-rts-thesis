@@ -1,7 +1,7 @@
 """Read only verified C1 fixture reports. No real IDs or production inference."""
 import math, statistics
 from pathlib import Path
-from src.tcp_ci.pre_freeze.durable_project_candidate import table_read
+from src.tcp_ci.pre_freeze.durable_project_candidate import table_read, verified_rows
 from src.tcp_ci.pre_freeze.execution_storage_candidate import verify_run_complete, verify_archived_fixture
 from src.tcp_ci.pre_freeze.sap_candidate import require
 from src.tcp_ci.pre_freeze.final_report_evidence_candidate import h3_break_even
@@ -20,7 +20,15 @@ def _rows(path, identity, reg, man):
     pid=identity['project_id']; schedule=identity['schedule']; cache={}
     def read(n):
         if n not in cache:
-            t=table_read(path/n,man['tables'][n]);cache[n]=t.to_dict('records')
+            meta = man['tables'][n]
+            if n.endswith('__h2_build.jsonl.gz'):
+                # Consume every verified row. SAP uses only static scalar evidence.
+                keep = [(i, c) for i, c in enumerate(meta['columns']) if c != 'selected_test_ids']
+                arm = meta['columns'].index('arm')
+                cache[n] = [{c: row[i] for i, c in keep}
+                            for row in verified_rows(path/n, meta) if row[arm] == 'static']
+            else:
+                cache[n] = table_read(path/n, meta).to_dict('records')
         return cache[n]
     def table(m,v,rho,t):return read(f'{m}__{v}__rho{rho}__{t}.jsonl.gz')
     def one(rows,**keys):

@@ -172,12 +172,14 @@ def verify_run_complete(report_path, identity, journal_path):
     return m
 
 
-def run_fixture(loader, identity, output, work, journal_path, *, budget=None):
+def run_fixture(loader, identity, output, work, journal_path, *, budget=None, grouped_rf=False):
     """Only existing generated fixture IDs. Never unlock real loader/runner.
     Production host sizing, snapshot/spool memory and real execution remain pending.
     """
     from src.tcp_ci.pre_freeze.loader_cursor_candidate import _run_generated_fixture
     require(loader.project_id in FIXTURES and identity['project_id']==loader.project_id and identity['execution_authorized'] is False and identity['scope']=='GENERATED_FIXTURE_ONLY','fixture execution lock')
+    require(type(grouped_rf) is bool and (grouped_rf ==
+            (identity['environment'].get('rf_mode') == 'grouped_ordinal_v1')), 'RF evidence identity')
     work=Path(work).resolve(strict=True); output=Path(output); journal_path=Path(journal_path)
     require(output.resolve()!=work and work not in output.resolve().parents and work not in journal_path.resolve().parents,'durable evidence must be outside scratch')
     budget=budget or ResourceBudget(work)
@@ -191,7 +193,7 @@ def run_fixture(loader, identity, output, work, journal_path, *, budget=None):
             def check(stage,spool):
                 budget.check(stage,spool.parent,loader_work,writer.tmp,j.path)
             rf_io = dict(rf_save_ns=0, rf_load_ns=0, rf_saves=0, rf_loads=0)
-            fits,physical,logical,receipts=_run_generated_fixture(loader,report_sink=writer.sink,evidence_v2=True,attempt_sink=j.finish,attempt_start=j.begin,on_fixed=j.fixed,history_store=store,resource_check=check,spool_root=work,rf_io=rf_io)
+            fits,physical,logical,receipts=_run_generated_fixture(loader,report_sink=writer.sink,evidence_v2=True,attempt_sink=j.finish,attempt_start=j.begin,on_fixed=j.fixed,history_store=store,resource_check=check,spool_root=work,rf_io=rf_io,stream_h2=True,grouped_rf=grouped_rf)
             manifest=writer.finish(physical,logical,receipts)
             require(verify_complete(writer.final,identity)==manifest,'publication verification mismatch')
             budget.check('after_report',loader_work,writer.final,j.path)

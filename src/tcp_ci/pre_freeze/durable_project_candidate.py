@@ -5,6 +5,7 @@ import gzip, hashlib, json, math, os, shutil, tempfile
 from pathlib import Path
 import numpy as np
 import pandas as pd
+from src.tcp_ci.pre_freeze.h2_groups_candidate import H2Groups
 
 TABLES=('rq1','bins','rq2','status','h2_build','h2_project','random_project','rq2_summary','rq3','rq3_blocks')
 MODELS=('logistic_regression','random_forest','xgboost')
@@ -37,16 +38,42 @@ def sync_dir(path):
 def write_bytes(path,b):
     with path.open('xb') as f:f.write(b);f.flush();os.fsync(f.fileno())
 def table_write(path,frame):
-    require(isinstance(frame,pd.DataFrame) and frame.columns.is_unique and all(isinstance(c,str) for c in frame.columns),'bad table schema')
+    return _write_frames(path, (frame,))
+
+
+def _write_frames(path, frames, project=None):
+    schema = None
+    count = 0
     with path.open('xb') as raw:
         with gzip.GzipFile(filename='',fileobj=raw,mode='wb',mtime=0) as out:
-            for row in frame.itertuples(index=False,name=None):out.write(encoded([cell(v) for v in row])+b'\n')
+            for frame in frames:
+                require(isinstance(frame,pd.DataFrame) and frame.columns.is_unique and
+                        all(isinstance(c,str) for c in frame.columns),'bad table schema')
+                if project is not None:
+                    require(set(frame.project)=={project},'foreign report project')
+                current = (list(frame.columns), [str(d) for d in frame.dtypes])
+                require(schema is None or current == schema, 'report group schema drift')
+                schema = current
+                for row in frame.itertuples(index=False,name=None):
+                    out.write(encoded([cell(v) for v in row])+b'\n')
+                count += len(frame)
+            require(schema is not None, 'missing report groups')
         raw.flush();os.fsync(raw.fileno())
-    return dict(columns=list(frame.columns),dtypes=[str(d) for d in frame.dtypes],rows=len(frame),sha256=sha(path),bytes=path.stat().st_size)
-def table_read(path,meta):
+    return dict(columns=schema[0],dtypes=schema[1],rows=count,sha256=sha(path),bytes=path.stat().st_size)
+def verified_rows(path,meta):
     require(path.stat().st_size==meta['bytes'] and sha(path)==meta['sha256'],'table fingerprint mismatch')
-    with gzip.open(path,'rt',encoding='utf-8') as f: rows=[json.loads(line) for line in f]
-    require(len(rows)==meta['rows'] and all(isinstance(r,list) and len(r)==len(meta['columns']) for r in rows),'table row/schema mismatch')
+    count = 0
+    with gzip.open(path,'rt',encoding='utf-8') as f:
+        for line in f:
+            row = json.loads(line)
+            require(isinstance(row,list) and len(row)==len(meta['columns']), 'table row/schema mismatch')
+            count += 1
+            yield row
+    require(count==meta['rows'], 'table row/schema mismatch')
+
+
+def table_read(path,meta):
+    rows = list(verified_rows(path,meta))
     # Consumers get explicit JSON scalar values; null is missing, dtype metadata retained.
     return pd.DataFrame(rows,columns=meta['columns'],dtype=object)
 def stratum_name(key):return f'{key[0]}__{key[1]}__rho{int(round(key[2]*100)):02d}'
@@ -96,6 +123,12 @@ class ProjectWriter:
         require(s.status.isin(['computed','INSUFFICIENT_CALIBRATION_SUPPORT']).all(),'unknown status')
         for n in TABLES:
             frame=tables[n]
+            if n == 'h2_build' and isinstance(frame, H2Groups):
+                name = stratum_name(key)+'__h2_build.jsonl.gz'
+                require(self.tmp is not None and not self.done and name not in self.meta,
+                        'writer not writable or duplicate table')
+                self.meta[name] = _write_frames(self.tmp/name, frame.frames(ARMS), pid)
+                continue
             if not frame.empty and 'project' in frame:require(set(frame.project)=={pid},'foreign report project')
             self._write(stratum_name(key)+'__'+n+'.jsonl.gz',frame)
         self.seen.add(key)

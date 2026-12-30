@@ -389,12 +389,7 @@ def fit_probability_model(
             "Training data is empty."
         )
 
-    classes = set(
-        np.asarray(
-            y_train,
-            dtype=int,
-        ).tolist()
-    )
+    classes = set(np.unique(np.asarray(y_train, dtype=int)))
 
     if classes != {0, 1}:
         raise ValueError(

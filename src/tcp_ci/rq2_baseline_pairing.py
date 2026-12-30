@@ -17,7 +17,7 @@ from numbers import Integral
 from typing import Optional, Sequence, Tuple
 
 from src.tcp_ci.rq2_baselines import (
-    BaselineResult,
+    BaselineResult, _sample_budget, _sample_count,
     random_matched_budget,
     random_matched_count,
     retest_all,
@@ -101,6 +101,7 @@ def pair_random_baselines_for_build(
     reference_selected_test_ids: Sequence[str],
     include_budget_sensitivity: bool = False,
     base_seed: int = WORKING_BASE_SEED,
+    _prepared=None,
 ) -> RandomPairedBuild:
     """Pair thirty seeded Random selections with one *already fixed* selection.
 
@@ -120,7 +121,12 @@ def pair_random_baselines_for_build(
     # canonical selection order and stable arithmetic. Reuse it unchanged.
     ids = tuple(test_ids)
     costs = tuple(estimated_costs_ms)
-    full = retest_all(ids, costs)
+    if _prepared is None:
+        full = retest_all(ids, costs)
+    else:
+        if (project, build, ids, costs) != _prepared.identity:
+            raise ValueError("Prepared H2 candidates do not match target")
+        full = _prepared.full
     if not isinstance(reference_selected_test_ids, (list, tuple)):
         raise ValueError("reference_selected_test_ids must be a sequence.")
     reference = tuple(reference_selected_test_ids)
@@ -142,7 +148,9 @@ def pair_random_baselines_for_build(
             project_id=project, build_index=build, condition_key=condition,
             repetition=rep, comparator="random_matched_count", base_seed=seed,
         )
-        matched = random_matched_count(ids, costs, k=k, seed=count_seed)
+        matched = (random_matched_count(ids, costs, k=k, seed=count_seed)
+                   if _prepared is None else
+                   _sample_count(ids, costs, _prepared.order, k, count_seed))
         if len(matched.selected_test_ids) != k:
             raise RuntimeError("Random baseline violated matched-count pairing.")
         budget_seed = None
@@ -152,8 +160,10 @@ def pair_random_baselines_for_build(
                 project_id=project, build_index=build, condition_key=condition,
                 repetition=rep, comparator="random_matched_budget", base_seed=seed,
             )
-            budget_baseline = random_matched_budget(
-                ids, costs, budget_ms=budget, seed=budget_seed
+            budget_baseline = (
+                random_matched_budget(ids, costs, budget_ms=budget, seed=budget_seed)
+                if _prepared is None else
+                _sample_budget(ids, costs, _prepared.order, budget, budget_seed, _prepared.exact)
             )
             if budget_baseline.estimated_cost_ms > budget:
                 raise RuntimeError("Random sensitivity exceeded estimated budget.")

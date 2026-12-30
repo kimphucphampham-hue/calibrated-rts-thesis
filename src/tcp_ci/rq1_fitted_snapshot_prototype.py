@@ -91,6 +91,7 @@ def fit_rq1_snapshot(
     calibration_config: dict,
     core_features_config: dict,
     timing_sink=None,
+    _generated_rf_root=None,
 ) -> RQ1FittedSnapshot:
     """Fit model/optional calibrators once; do not consume any evaluation row.
 
@@ -129,6 +130,11 @@ def fit_rq1_snapshot(
             raise ValueError("model_fit/calibration chronology violation")
     if int(fit_indices.max()) > int(indices.max()):
         raise ValueError("model_fit exceeds development boundary")
+    last_development = int(indices.max())
+    last_fit = int(fit_indices.max())
+    del indices, fit_indices
+    if not calibration.empty:
+        del cal_indices
     sufficient = bool(split.sufficient)
     if sufficient and calibration.empty:
         raise ValueError("sufficient calibration split unexpectedly empty")
@@ -137,12 +143,19 @@ def fit_rq1_snapshot(
         model_name=model_name, feature_columns=list(features), model_config=model_config
     )
     t = clock()
-    fitted_model = fit_probability_model(
-        model,
-        model_fit[list(features)],
-        model_fit["failed"],
-    )
+    x, y = model_fit[list(features)], model_fit["failed"]
+    if _generated_rf_root is None:
+        fitted_model = fit_probability_model(model, x, y)
+    else:
+        from src.tcp_ci.pre_freeze.generated_rf import GeneratedGroups
+        if model_name != "random_forest" or len(x) > 800 or len(x) != len(y) or set(
+            development.project_id
+        ) not in ({"datasets/synthetic@fixture"}, {"datasets/synthetic@fixture2"}):
+            raise ValueError("generated RF only")
+        fitted_model = GeneratedGroups(model, x, y, _generated_rf_root)
+    del x, y
     model_fit_ns = clock() - t
+    del model_fit
     calibration_prediction_ns = platt_fit_ns = isotonic_fit_ns = 0
     platt = isotonic = None
     if sufficient:
@@ -167,8 +180,8 @@ def fit_rq1_snapshot(
         platt=platt,
         isotonic=isotonic,
         calibration_support_sufficient=sufficient,
-        last_development_build_index=int(indices.max()),
-        model_fit_last_build_index=int(fit_indices.max()),
+        last_development_build_index=last_development,
+        model_fit_last_build_index=last_fit,
         calibration_first_build_index=calibration_min,
         calibration_last_build_index=calibration_max,
     )
